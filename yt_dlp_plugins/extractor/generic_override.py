@@ -1,9 +1,14 @@
+# ==============================================================================
+# Based on: https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/generic.py
+# GenericIE._real_extract, copied whole. Sole functional change vs upstream:
+# _request_webpage(..., expected_status=404), and plugin_name='expected404'.
+# Updated to upstream master @ 9370822e (2026-12-01, deprecate compat_etree_fromstring).
+# ==============================================================================
 import re
 import xml.etree.ElementTree
 import urllib.parse
 
 from yt_dlp.extractor.generic import GenericIE as _OriginalGenericIE
-from yt_dlp.compat import compat_etree_fromstring
 from yt_dlp.networking.exceptions import HTTPError
 from yt_dlp.networking.impersonate import ImpersonateTarget
 from yt_dlp.cookies import LenientSimpleCookie
@@ -174,10 +179,7 @@ class _GenericIE(_OriginalGenericIE, plugin_name='expected404'):
         self.report_extraction(video_id)
 
         try:
-            try:
-                doc = compat_etree_fromstring(webpage)
-            except xml.etree.ElementTree.ParseError:
-                doc = compat_etree_fromstring(webpage.encode())
+            doc = xml.etree.ElementTree.fromstring(webpage)
             if doc.tag == 'rss':
                 self.report_detected('RSS feed')
                 return self._extract_rss(url, video_id, doc)
