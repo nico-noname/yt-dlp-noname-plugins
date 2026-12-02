@@ -1,6 +1,7 @@
 # ==============================================================================
 # Based on: https://github.com/c-basalt/yt-dlp/blob/rplay-native/yt_dlp/extractor/rplaylive.py
 # Original c-basalt
+# Updated to upstream rplay-native @ c64d8aeb909867608b6e2ad752fa5779fe1f9e22 (2026-11-15)
 # ==============================================================================
 
 import json
@@ -19,6 +20,7 @@ from yt_dlp.utils import (
     parse_iso8601,
     parse_qs,
     traverse_obj,
+    try_call,
     url_or_none,
 )
 
@@ -29,6 +31,7 @@ class RPlayBaseIE(InfoExtractor):
     _user_id = None
     _refresh_token = None
     _jwt_token = None
+    _cf_turnstile_pass = None
 
     @property
     def user_id(self):
@@ -46,6 +49,48 @@ class RPlayBaseIE(InfoExtractor):
             'requestorOid': self.user_id,
             'loginType': 'rplay',
         } if self.user_id else {}
+
+    @property
+    def cf_turnstile_pass(self):
+        if not self._cf_turnstile_pass and (stored := self.cache.load('rplaylive', 'cf_pass')):
+            self._cf_turnstile_pass = stored
+        if self._cf_turnstile_pass:
+            if (try_call(lambda: int(self._cf_turnstile_pass.split('.')[0])) or 0) < time.time() * 1000:
+                self.write_debug('removing expired turnstile browser pass')
+                self._cf_turnstile_pass = None
+        return self._cf_turnstile_pass
+
+    @cf_turnstile_pass.setter
+    def cf_turnstile_pass(self, new_pass: str):
+        self.cache.store('rplaylive', 'cf_pass', new_pass)
+        self._cf_turnstile_pass = new_pass
+
+    def _download_turnstile_json(self, url_or_request, video_id, *args, headers={}, **kwargs):
+        if provider := self._configuration_arg('turnstile_provider', ie_key='rplaylive', default=[None])[0]:
+            query = {'url': 'https://rplay.live', 'sitekey': '0x4AAAAAAFpJTWip4zXSkTi4'}
+            headers = {**headers, **self._download_json(provider, None, query=query, note='request turnstile headers')}
+        elif self.cf_turnstile_pass:
+            headers['x-browser-pass'] = self.cf_turnstile_pass
+        elif token := self._configuration_arg('turnstile_token', ie_key='rplaylive', casesense=True, default=[None])[0]:
+            if re.match(r'\d{13}\.[\da-f]{64}', token):
+                self.report_warning('Expected turnstile token but browser pass found, trying it for pass')
+                self.cf_turnstile_pass = token
+                headers['x-browser-pass'] = self.cf_turnstile_pass
+            else:
+                headers['x-turnstile-token'] = token
+        else:
+            self.report_warning(
+                'Request is likely to fail due to cloudflare turnstile challenge. '
+                'Use --extractor-args "rplaylive:turnstile_token=1.XXXXXX" to provide challenge token. '
+                'Or use --extractor-args "rplaylive:turnstile_provider=http://XXXX" to your json endpoint '
+                'that returns dict of challenge headers to use. '
+                'Or edit ~/.cache/yt-dlp/rplaylive/cf_pass.json to store browser pass')
+        data, urlh = self._download_json_handle(url_or_request, video_id, *args, headers=headers, **kwargs)
+        if new_pass := urlh.headers.get('x-browser-pass'):
+            self.cf_turnstile_pass = new_pass
+        elif 'x-turnstile-token' in headers:
+            self.report_warning('x-browser-pass absent from response, possibly invalid token or was rejected as bot')
+        return data
 
     @property
     def refresh_token_header(self):
@@ -86,7 +131,6 @@ class RPlayBaseIE(InfoExtractor):
                 self._refresh_token = result['refreshToken']
                 self._jwt_token = result['token']
                 self._user_id = result['user']['_id']
-                self.write_debug(f'rplaylive refresh_token: {self._refresh_token}')
             else:
                 self.report_warning('Failed to login using email password')
         elif re.match(r'[0-9a-f]{24}', username):
@@ -176,7 +220,7 @@ class RPlayVideoIE(RPlayBaseIE):
             'thumbnail': 'https://pb.rplay.live/thumbnail/682065da13ed2c564c77d8f7',
             'uploader': 'Seldea',
             'uploader_id': '64d483add2c96306099ef734',
-            'tags': ['셀데아', '무료', 'Free', '無料', 'セルデア'],
+            'tags': 'count:4',
             'like_count': int,
             'view_count': int,
             'location': 'KR',
@@ -392,8 +436,8 @@ class RPlayLiveIE(RPlayBaseIE):
             'customUrl' if short == 'c' else 'userOid': user_id})
         user_id = user_info['_id']
 
-        live_info = self._download_json('https://api.rplay.live/live/play', user_id, query={
-            'creatorOid': user_id, **self.requestor_query}, headers=self.jwt_header)
+        live_info = self._download_turnstile_json('https://api.rplay.live/live/play', user_id, query={
+            'creatorOid': user_id, 'platformType': 'rplay', 'key': '', **self.requestor_query}, headers=self.jwt_header)
 
         stream_state = live_info['streamState']
         if stream_state == 'offline':
@@ -409,14 +453,26 @@ class RPlayLiveIE(RPlayBaseIE):
                 if traverse_obj(live_info, ('tierHashes', lambda _, v: v == 'free', any)):
                     raise ExtractorError('The livestream requires a free subscription to access', expected=True)
                 raise ExtractorError('You do not have access to the livestream', expected=True)
-            key2 = traverse_obj(self._download_json(
-                'https://api.rplay.live/live/key2', user_id, 'getting live key',
-                headers=self.jwt_header, query=self.requestor_query), ('authKey', {str})) if self.user_id else ''
-            if key2 is None:
-                raise ExtractorError('Failed to get playlist key')
-            formats = self._extract_m3u8_formats(
-                'https://api.rplay.live/live/stream/playlist.m3u8', user_id,
-                query={'creatorOid': user_id, 'key2': key2}, headers={'Referer': 'https://rplay.live'})
+
+            if live_info.get('streamId', '').startswith('byteplus-'):
+                urls = self._download_turnstile_json(
+                    'https://api.rplay.live/live/bytedance/play-urls', user_id, query={
+                        'creatorId': user_id, 'userId': self.user_id or '', 'platformType': 'rplay',
+                        **({'token': self.jwt_token} if self.jwt_token else {}),
+                    }, headers=self.jwt_header, note='Downloading playurls')['playUrls']
+                formats = [{'format_id': k, 'url': v} for k, v in urls.items()]
+            elif m3u8_url := traverse_obj(live_info, ('livestreamUrl', {url_or_none})):
+                formats = self._extract_m3u8_formats(
+                    m3u8_url, user_id, headers={'Referer': 'https://rplay.live'})
+            else:
+                key2 = traverse_obj(self._download_json(
+                    'https://api.rplay.live/live/key2', user_id, 'getting live key',
+                    headers=self.jwt_header, query=self.requestor_query), ('authKey', {str})) if self.user_id else ''
+                if key2 is None:
+                    raise ExtractorError('Failed to get playlist key')
+                formats = self._extract_m3u8_formats(
+                    'https://api.rplay.live/live/stream/playlist.m3u8', user_id,
+                    query={'creatorOid': user_id, 'key2': key2}, headers={'Referer': 'https://rplay.live'})
 
             return {
                 'id': live_info.get('oid') or user_id,
