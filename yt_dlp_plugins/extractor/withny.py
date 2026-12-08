@@ -20,6 +20,47 @@ from yt_dlp.utils import (
     url_or_none,
 )
 
+# Workaround for an upstream yt-dlp bug: the websockets request handler passes
+# the handshake response's raw `websockets.datastructures.Headers` to
+# yt_dlp.networking.common.Response, whose __init__ iterates headers.items().
+# Headers.__getitem__ raises MultipleValuesError when a header appears more
+# than once, and withny's handshake response sends multiple Set-Cookie
+# headers, so a live-channel request fails with:
+#   [websockets] Unexpected error: MultipleValuesError: 'set-cookie'
+# Same fix as c-basalt's fork (yt_dlp/networking/_websockets.py): convert the
+# headers via raw_items() into an email.message.Message first. Harmless when
+# there are no duplicate headers, and redundant if upstream ever fixes it.
+try:
+    import io as _io
+    from email.message import Message as _Message
+
+    from yt_dlp.networking import _websockets as _yt_dlp_websockets
+    from yt_dlp.networking.websocket import WebSocketResponse as _WebSocketResponse
+
+    class _FixedWebsocketsResponseAdapter(_yt_dlp_websockets.WebsocketsResponseAdapter):
+        def __init__(self, ws, url):
+            headers = _Message()
+            for name, value in ws.response.headers.raw_items():
+                headers.add_header(name, value)
+            _WebSocketResponse.__init__(
+                self,
+                fp=_io.BytesIO(ws.response.body or b''),
+                url=url,
+                headers=headers,
+                status=ws.response.status_code,
+                reason=ws.response.reason_phrase,
+            )
+            self._ws = ws
+            # yt-dlp master added _stack (from_context); keep the attribute
+            # present so the inherited close() works there too.
+            self._stack = None
+
+    _yt_dlp_websockets.WebsocketsResponseAdapter = _FixedWebsocketsResponseAdapter
+except Exception:
+    # websockets not installed, or yt-dlp internals changed: the plugin still
+    # loads, live extraction just fails the same way it did before.
+    pass
+
 
 class WithnyBaseIE(InfoExtractor):
     _VALID_URL = False
