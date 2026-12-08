@@ -7,7 +7,6 @@ import itertools
 import json
 import random
 import re
-import time
 
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking import Request
@@ -16,7 +15,6 @@ from yt_dlp.utils import (
     UserNotLive,
     clean_html,
     int_or_none,
-    jwt_decode_hs256,
     parse_iso8601,
     traverse_obj,
     url_or_none,
@@ -141,39 +139,37 @@ class WithnyLiveIE(WithnyBaseIE):
             if not self._downloader.params.get('wait_for_video'):
                 raise UserNotLive(f'Channel is not live: {live_status}')
 
-        token = traverse_obj(self._search_next_seg('session', webpage, user_id), (
-            ..., 'accessToken', {str}, any))
-        if not token or not (expiry := traverse_obj(token, ({jwt_decode_hs256}, 'exp', {int}))):
+        if not self._get_cookies(url).get('__Secure-next-auth.session-token'):
             self.raise_login_required()
 
         ws = self._request_webpage(Request(
-            'wss://api.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
-            query={'uuid': channel_id, 'token': token, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
+            'wss://www.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
+            query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
             user_id, note='Fetching stream info via WebSocket')
         ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
-        while True:
-            if isinstance(msg := ws.recv(), str):
-                if expiry - time.time() < 300:  # we should get token valid for 24hr and heartbeat every 25s
-                    raise UserNotLive
-                if 'token is invalid' in msg or 'Forbidden' in msg:
-                    self.raise_login_required(f'Invalid login info: {msg}')
+        try:
+            while True:
+                if isinstance(msg := ws.recv(), str):
+                    if 'token is invalid' in msg or 'Forbidden' in msg:
+                        self.raise_login_required(f'Invalid login info: {msg}')
 
-                if msg.startswith('42/channels,["stream"'):
-                    stream_data = json.loads(msg.split(',', maxsplit=1)[1])[1]
-                    break
-                elif msg == '2':
-                    ws.send('3')  # heartbeat
-                elif 'changeNumOfStandby' in msg:
-                    if self._downloader.params.get('wait_for_video'):
-                        self.to_screen(f'{user_id}: channel is on standby')
-                    else:
-                        raise UserNotLive
-                elif 'streamStart' in msg:
-                    return self._real_extract(url)
+                    if msg.startswith('42/channels,["stream"'):
+                        stream_data = json.loads(msg.split(',', maxsplit=1)[1])[1]
+                        break
+                    elif msg == '2':
+                        ws.send('3')  # heartbeat
+                    elif 'changeNumOfStandby' in msg:
+                        if self._downloader.params.get('wait_for_video'):
+                            self.to_screen(f'{user_id}: channel is on standby')
+                        else:
+                            raise UserNotLive
+                    elif 'streamStart' in msg:
+                        return self._real_extract(url)
+        finally:
+            ws.close()
 
         stream_id = stream_data['uuid']
-        m3u8_url = self._download_json(f'https://www.withny.fun/api/streams/{stream_id}/playback-url', user_id,
-                                       headers={'Authorization': f'Bearer {token}'})
+        m3u8_url = self._download_json(f'https://www.withny.fun/api/streams/{stream_id}/playback-url', user_id)
         m3u8_headers = {'referer': 'https://www.withny.fun/', 'origin': 'https://www.withny.fun'}
 
         return {
