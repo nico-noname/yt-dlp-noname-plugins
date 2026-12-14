@@ -2,7 +2,7 @@
 # Based on: https://github.com/yt-dlp/yt-dlp/blob/master/yt_dlp/extractor/generic.py
 # GenericIE._real_extract, copied whole. Sole functional change vs upstream:
 # _request_webpage(..., expected_status=404), and plugin_name='expected404'.
-# Updated to upstream master @ 9370822e (2026-12-01, deprecate compat_etree_fromstring).
+# Updated to upstream master @ 66f1f42f (checked 2026-12-14, __cf_bm cookie from multiple set-cookie headers).
 # ==============================================================================
 import re
 import xml.etree.ElementTree
@@ -92,8 +92,10 @@ class _GenericIE(_OriginalGenericIE, plugin_name='expected404'):
                 and b'<title>Attention Required! | Cloudflare</title>' not in res.read()
             ):
                 raise
-            cf_cookie_domain = traverse_obj(
-                LenientSimpleCookie(res.get_header('set-cookie')), ('__cf_bm', 'domain'))
+            cookies = LenientSimpleCookie()
+            for header in res.headers.get_all('set-cookie', []):
+                cookies.load(header)
+            cf_cookie_domain = traverse_obj(cookies, ('__cf_bm', 'domain'))
             if cf_cookie_domain:
                 self.write_debug(f'Clearing __cf_bm cookie for {cf_cookie_domain}')
                 self.cookiejar.clear(domain=cf_cookie_domain, path='/', name='__cf_bm')
