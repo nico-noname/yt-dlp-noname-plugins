@@ -570,10 +570,13 @@ class NiconicoChannelPlusIE(NicoChannelBaseIE):
             }),
             '__post_extractor': self.extract_comments(
                 url=url,
-                comment_group_id=traverse_obj(video_info, ('video_comment_setting', 'comment_group_id'))),
+                comment_group_id=traverse_obj(video_info, ('video_comment_setting', 'comment_group_id')),
+                # Local fix: comment host depends on comment_server_destination.send_flag
+                use_messaging_host=traverse_obj(
+                    video_info, ('comment_server_destination', 'send_flag')) is True),
         }
 
-    def _get_comments(self, url, comment_group_id):
+    def _get_comments(self, url, comment_group_id, use_messaging_host=False):
         if not comment_group_id:
             return None
         # Local fix: upstream calls a nonexistent _parse_video_id here
@@ -584,8 +587,10 @@ class NiconicoChannelPlusIE(NicoChannelBaseIE):
             note='Getting comment token', errnote='Unable to get comment token',
         )['data']['access_token']
 
+        # Local fix: migrated groups live on api.messaging.sheeta.com, not comm-api
+        comment_host = 'api.messaging.sheeta.com' if use_messaging_host else 'comm-api.sheeta.com'
         comment_list = self._download_json(
-            'https://comm-api.sheeta.com/messages.history', video_id=f'{video_id}/comments',
+            f'https://{comment_host}/messages.history', video_id=f'{video_id}/comments',
             note='Fetching comments', errnote='Unable to fetch comments',
             headers={'Content-Type': 'application/json'},
             query={
