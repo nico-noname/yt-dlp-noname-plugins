@@ -576,7 +576,8 @@ class NiconicoChannelPlusIE(NicoChannelBaseIE):
     def _get_comments(self, url, comment_group_id):
         if not comment_group_id:
             return None
-        video_id = self._parse_video_id(url)
+        # Local fix: upstream calls a nonexistent _parse_video_id here
+        video_id = self._match_video_id(url).group('id')
 
         comment_access_token = self._download_api_json(
             url, f'video_pages/{video_id}/comments_user_token', f'{video_id}/comments',
