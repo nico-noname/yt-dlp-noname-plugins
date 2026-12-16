@@ -79,10 +79,12 @@ class WithnyBaseIE(InfoExtractor):
         ))
 
     def _parse_archive(self, archive_data, video_id):
-        if (record_count := len(archive_data.get('ivsRecords'))) != 1:
+        if (record_count := len(archive_data.get('ivsRecords') or [])) != 1:
             self.report_warning(f'Expected single ivsRecords, got {record_count}')
         m3u8_url = traverse_obj(archive_data, ('ivsRecords', 0, 'archiveUrl', {url_or_none}))
-        for name, value in archive_data['cookies'].items():
+        if not m3u8_url:
+            raise ExtractorError('Failed to find archive URL')
+        for name, value in (archive_data.get('cookies') or {}).items():
             self._set_cookie('.withny.fun', name, value, discard=True)
         return {
             'id': video_id,
@@ -125,7 +127,7 @@ class WithnyVideoIE(WithnyBaseIE):
         video_id = self._match_id(url)
 
         webpage = self._download_webpage(f'https://www.withny.fun/user/archives/{video_id}', video_id)
-        archive_data = self._search_next_seg('archiveData', webpage, video_id)[0]
+        archive_data = (self._search_next_seg('archiveData', webpage, video_id) or [None])[0]
         if not archive_data:
             raise ExtractorError('Failed to find archive data')
         return self._parse_archive(archive_data, video_id)
@@ -146,16 +148,16 @@ class WithnyPurchaseListIE(WithnyBaseIE):
             page_size = 1
             for page in itertools.count(1):
                 webpage = self._download_webpage(url, 'archive', query={'page': page})
-                archives = self._search_next_seg('initialArchives', webpage, f'page-{page}')[0]
-                if not archives.get('data'):
+                archives = (self._search_next_seg('initialArchives', webpage, f'page-{page}') or [None])[0]
+                if not archives or not archives.get('data'):
                     break
                 for item in traverse_obj(archives, ('data', ..., {
                     'id': ('uuid', {str}),
                     'title': ('title', {str}),
                 })):
                     yield self.url_result(f'https://www.withny.fun/user/archives/{item["id"]}', WithnyVideoIE, **item)
-                page_size = max(page_size, len(archives['data']))
-                if page * page_size >= archives['count']:
+                page_size = max(page_size, len(archives.get('data') or []))
+                if page * page_size >= (archives.get('count') or 0):
                     break
         return self.playlist_result(_entries(), 'archives')
 
@@ -174,9 +176,12 @@ class WithnyLiveIE(WithnyBaseIE):
         user_id = self._match_id(url)
 
         webpage = self._download_webpage(url, user_id)
-        channel_data = self._search_next_seg('initialCast', webpage, user_id)[0]
-        channel_id = channel_data['ivsChannel']['uuid']
-        if (live_status := channel_data['ivsChannel']['state']) != 'live':
+        channel_data = (self._search_next_seg('initialCast', webpage, user_id) or [None])[0]
+        channel_id = traverse_obj(channel_data, ('ivsChannel', 'uuid', {str}))
+        live_status = traverse_obj(channel_data, ('ivsChannel', 'state', {str}))
+        if not channel_id or not live_status:
+            raise ExtractorError('Failed to find channel data')
+        if live_status != 'live':
             if not self._downloader.params.get('wait_for_video'):
                 raise UserNotLive(f'Channel is not live: {live_status}')
 
