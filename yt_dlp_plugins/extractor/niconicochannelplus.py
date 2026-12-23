@@ -8,8 +8,8 @@ import functools
 import hashlib
 import http.cookiejar
 import json
-import random
 import re
+import secrets
 import string
 import time
 import urllib.parse
@@ -98,7 +98,9 @@ class SiteContext:
                 'You can use --cookies cookies.txt alone after a valid refresh_token is stored inside')
 
     def _parse_jwt_timeout(self, access_token):
-        return jwt_decode_hs256(access_token)['exp'] - time.time()
+        # A token without exp counts as already expired (refresh / warn
+        # and drop it) instead of raising KeyError.
+        return (jwt_decode_hs256(access_token).get('exp') or 0) - time.time()
 
     @functools.cached_property
     def _auth_settings(self):
@@ -147,7 +149,8 @@ class SiteContext:
 
     def _perform_password_login(self, username, password):
         def _random_string():
-            return ''.join(random.choices(f'{string.digits}{string.ascii_letters}-_~.', k=43))
+            # PKCE verifier / state / nonce: use a CSPRNG, not random.
+            return ''.join(secrets.choice(f'{string.digits}{string.ascii_letters}-_~.') for _ in range(43))
 
         code_verifier = _random_string()
         code_challenge = base64.urlsafe_b64encode(
@@ -227,14 +230,14 @@ class SiteContext:
     def settings(self):
         return self._settings
 
-    def download_api_json(self, path, video_id, headers={}, **kwargs):
+    def download_api_json(self, path, video_id, headers=None, **kwargs):
         path = f'/{path}' if path[0] != '/' else path
         headers = {
             'Origin': self._site_url.strip('/'),
             'Referer': self._site_url,
             'Fc_site_id': self._settings['fanclub_site_id'],
             'Fc_use_device': 'null',
-            **headers,
+            **(headers or {}),
         }
         if self._jwt_token:
             headers['Authorization'] = f'Bearer {self._jwt_token}'
@@ -489,8 +492,8 @@ class NiconicoChannelPlusIE(NicoChannelBaseIE):
             yield self.url_result(url, NiconicoChannelPlusIE)
             raise self.StopExtraction
 
-    def _download_channel_data(self, url, *args, headers={}, **kwargs):
-        headers['Fc_site_id'] = self._get_fanclub_site_id(url)
+    def _download_channel_data(self, url, *args, headers=None, **kwargs):
+        headers = {**(headers or {}), 'Fc_site_id': self._get_fanclub_site_id(url)}
         return self._download_api_json(url, *args, headers=headers, **kwargs)['data']
 
     def _process_preview(self, fmt):
