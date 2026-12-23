@@ -36,6 +36,15 @@ class OtobananaBaseIE(InfoExtractor):
     # ones that used to be served with ?is_adult=true.
     _ADULT_CATEGORIES = {'for_men', 'for_women', 'bl', 'liliy', 'maniac'}
 
+    @staticmethod
+    def _quote_id(id_):
+        # IDs come from the URL; quote them for API paths so '/' or '..'
+        # in an ID cannot traverse to a different endpoint. quote() never
+        # encodes '.', so encode all-dot IDs explicitly.
+        if set(id_) == {'.'}:
+            return '%2E' * len(id_)
+        return urllib.parse.quote(id_, safe='')
+
     def _extract_formats(self, audio_url, fallback_audio_url, cast_id):
         formats = []
         if audio_url:
@@ -101,13 +110,13 @@ class OtobananaIE(OtobananaBaseIE):
 
     def _real_extract(self, url):
         cast_id = self._match_valid_url(url).group('id')
-        try:
-            post = self._download_json(
-                f'{self._API_BASE}/posts/{cast_id}', cast_id)
-        except ExtractorError:
-            # Locked (followers-only / purchased) posts 404 here without
-            # login, as do deleted or nonexistent ones. _download_json
-            # raises ExtractorError (not DownloadError) on HTTP errors.
+        # Locked (followers-only / purchased) posts 404 here without
+        # login, as do deleted or nonexistent ones; only that 404 becomes
+        # the clean 'unavailable' error, other failures propagate as-is.
+        post, handle = self._download_json_handle(
+            f'{self._API_BASE}/posts/{self._quote_id(cast_id)}', cast_id,
+            expected_status=404)
+        if handle.status == 404:
             raise ExtractorError(
                 'This post is unavailable. It may be locked, followers-only, '
                 'purchased-only, or deleted.', expected=True)
@@ -130,6 +139,8 @@ class OtobananaUserCastIE(OtobananaBaseIE):
         # Note the param is 'author', not 'authorId' — /api/posts ignores
         # authorId and returns the global timeline instead.
         cursor = None
+        seen_cursors = set()
+        seen_ids = set()
         while True:
             query = {'author': author_id, 'postType': 'voice'}
             if cursor:
@@ -139,8 +150,9 @@ class OtobananaUserCastIE(OtobananaBaseIE):
                 author_id, note='Downloading JSON metadata')
             for entry in traverse_obj(data, ('results', {list})) or []:
                 entry_id = traverse_obj(entry, ('id', {str_or_none}))
-                if not entry_id:
+                if not entry_id or entry_id in seen_ids:
                     continue
+                seen_ids.add(entry_id)
                 info = self._parse_post(entry)
                 info.update({
                     'webpage_url': f'https://otobanana.com/voiceposts/{entry_id}',
@@ -164,13 +176,15 @@ class OtobananaUserCastIE(OtobananaBaseIE):
                     continue
                 yield info
             cursor = traverse_obj(data, ('next', {str_or_none}))
-            if not cursor:
+            # Guard against a cursor cycle looping forever.
+            if not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
 
     def _real_extract(self, url):
         user_id = self._match_valid_url(url).group('id')
         user_info = self._download_json(
-            f'{self._API_BASE}/users/{user_id}', user_id,
+            f'{self._API_BASE}/users/{self._quote_id(user_id)}', user_id,
             note='Downloading user JSON metadata')
         return self.playlist_result(
             self._entries(user_id),
