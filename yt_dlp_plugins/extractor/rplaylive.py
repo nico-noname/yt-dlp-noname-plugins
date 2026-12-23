@@ -39,8 +39,14 @@ class RPlayBaseIE(InfoExtractor):
 
     @property
     def jwt_token(self):
-        if self._jwt_token and jwt_decode_hs256(self._jwt_token)['exp'] - time.time() < 240:
-            self._perform_refresh()
+        if self._jwt_token:
+            # A token without a usable exp is treated as expired and
+            # dropped, instead of crashing or retrying refresh per request.
+            exp = try_call(lambda: jwt_decode_hs256(self._jwt_token).get('exp'))
+            if exp is None:
+                self._jwt_token = None
+            elif exp - time.time() < 240:
+                self._perform_refresh()
         return self._jwt_token
 
     @property
@@ -65,7 +71,8 @@ class RPlayBaseIE(InfoExtractor):
         self.cache.store('rplaylive', 'cf_pass', new_pass)
         self._cf_turnstile_pass = new_pass
 
-    def _download_turnstile_json(self, url_or_request, video_id, *args, headers={}, **kwargs):
+    def _download_turnstile_json(self, url_or_request, video_id, *args, headers=None, **kwargs):
+        headers = dict(headers or {})
         if provider := self._configuration_arg('turnstile_provider', ie_key='rplaylive', default=[None])[0]:
             query = {'url': 'https://rplay.live', 'sitekey': '0x4AAAAAAFpJTWip4zXSkTi4'}
             headers = {**headers, **self._download_json(provider, None, query=query, note='request turnstile headers')}
