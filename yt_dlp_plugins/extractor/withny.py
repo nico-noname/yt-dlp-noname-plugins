@@ -7,6 +7,7 @@ import itertools
 import json
 import random
 import re
+import time
 
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking import Request
@@ -35,18 +36,28 @@ try:
     from email.message import Message as _Message
 
     from yt_dlp.networking import _websockets as _yt_dlp_websockets
+    from yt_dlp.networking.exceptions import (
+        ProxyError as _ProxyError,
+        TransportError as _TransportError,
+    )
     from yt_dlp.networking.websocket import WebSocketResponse as _WebSocketResponse
+    from yt_dlp.socks import ProxyError as _SocksProxyError
+
+    def _convert_ws_headers(headers):
+        if not hasattr(headers, 'raw_items'):
+            return headers
+        converted = _Message()
+        for name, value in headers.raw_items():
+            converted.add_header(name, value)
+        return converted
 
     class _FixedWebsocketsResponseAdapter(_yt_dlp_websockets.WebsocketsResponseAdapter):
         def __init__(self, ws, url):
-            headers = _Message()
-            for name, value in ws.response.headers.raw_items():
-                headers.add_header(name, value)
             _WebSocketResponse.__init__(
                 self,
                 fp=_io.BytesIO(ws.response.body or b''),
                 url=url,
-                headers=headers,
+                headers=_convert_ws_headers(ws.response.headers),
                 status=ws.response.status_code,
                 reason=ws.response.reason_phrase,
             )
@@ -55,7 +66,32 @@ try:
             # present so the inherited close() works there too.
             self._stack = None
 
+        def recv(self, timeout=None):
+            # Upstream recv() takes no timeout and blocks forever; pass the
+            # timeout through so callers can bound the wait. A timeout is
+            # re-raised as-is (not wrapped in TransportError) so the caller
+            # can tell it apart from a broken connection.
+            try:
+                return self._ws.recv(timeout=timeout)
+            except TimeoutError:
+                raise
+            except _SocksProxyError as e:
+                raise _ProxyError(cause=e) from e
+            except Exception as e:
+                raise _TransportError(cause=e) from e
+
     _yt_dlp_websockets.WebsocketsResponseAdapter = _FixedWebsocketsResponseAdapter
+
+    # The handshake-failure path in _websockets.py builds a plain Response
+    # from the failed handshake's raw Headers, which hits the same
+    # MultipleValuesError before the HTTPError can be raised. Convert the
+    # headers there too; this name is only used for that construction.
+    class _FixedWebsocketsResponse(_yt_dlp_websockets.Response):
+        def __init__(self, fp, url, headers, status=200, reason=None, extensions=None):
+            super().__init__(
+                fp, url, _convert_ws_headers(headers), status, reason, extensions)
+
+    _yt_dlp_websockets.Response = _FixedWebsocketsResponse
 except Exception:
     # websockets not installed, or yt-dlp internals changed: the plugin still
     # loads, live extraction just fails the same way it did before.
@@ -174,28 +210,55 @@ class WithnyLiveIE(WithnyBaseIE):
 
     def _real_extract(self, url):
         user_id = self._match_id(url)
+        wait_for_video = bool(self._downloader.params.get('wait_for_video'))
+        # Without --wait-for-video, bound the WebSocket wait: a live channel
+        # whose 'stream' message never arrives (e.g. a passcode is required)
+        # would otherwise block on recv() forever. With --wait-for-video the
+        # wait is the point, so it stays unbounded. 120s matches the timeout
+        # c-basalt's upstream enforces on this loop.
+        deadline = None if wait_for_video else time.monotonic() + 120
 
-        webpage = self._download_webpage(url, user_id)
-        channel_data = (self._search_next_seg('initialCast', webpage, user_id) or [None])[0]
-        channel_id = traverse_obj(channel_data, ('ivsChannel', 'uuid', {str}))
-        live_status = traverse_obj(channel_data, ('ivsChannel', 'state', {str}))
-        if not channel_id or not live_status:
-            raise ExtractorError('Failed to find channel data')
-        if live_status != 'live':
-            if not self._downloader.params.get('wait_for_video'):
+        while True:
+            webpage = self._download_webpage(url, user_id)
+            channel_data = (self._search_next_seg('initialCast', webpage, user_id) or [None])[0]
+            channel_id = traverse_obj(channel_data, ('ivsChannel', 'uuid', {str}))
+            live_status = traverse_obj(channel_data, ('ivsChannel', 'state', {str}))
+            if not channel_id or not live_status:
+                raise ExtractorError('Failed to find channel data')
+            if live_status != 'live' and not wait_for_video:
                 raise UserNotLive(f'Channel is not live: {live_status}')
 
-        if not self._get_cookies(url).get('__Secure-next-auth.session-token'):
-            self.raise_login_required()
+            if not self._get_cookies(url).get('__Secure-next-auth.session-token'):
+                self.raise_login_required()
 
-        ws = self._request_webpage(Request(
-            'wss://www.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
-            query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
-            user_id, note='Fetching stream info via WebSocket')
-        ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
-        try:
-            while True:
-                if isinstance(msg := ws.recv(), str):
+            ws = self._request_webpage(Request(
+                'wss://www.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
+                query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
+                user_id, note='Fetching stream info via WebSocket')
+            ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
+            stream_data = None
+            standby_reported = False
+            try:
+                while True:
+                    timeout = None if deadline is None else deadline - time.monotonic()
+                    if timeout is not None and timeout <= 0:
+                        raise ExtractorError(
+                            'Timed out waiting for stream info; the channel may '
+                            'require a passcode', expected=True)
+                    try:
+                        # The adapter above accepts a timeout; if the
+                        # workaround did not apply, fall back to a blocking
+                        # recv and rely on the deadline check between
+                        # messages (heartbeats keep them coming).
+                        msg = ws.recv(timeout=timeout)
+                    except TypeError:
+                        msg = ws.recv()
+                    except TimeoutError:
+                        raise ExtractorError(
+                            'Timed out waiting for stream info; the channel may '
+                            'require a passcode', expected=True) from None
+                    if not isinstance(msg, str):
+                        continue
                     if 'token is invalid' in msg or 'Forbidden' in msg:
                         self.raise_login_required(f'Invalid login info: {msg}')
 
@@ -205,16 +268,24 @@ class WithnyLiveIE(WithnyBaseIE):
                     elif msg == '2':
                         ws.send('3')  # heartbeat
                     elif 'changeNumOfStandby' in msg:
-                        if self._downloader.params.get('wait_for_video'):
-                            self.to_screen(f'{user_id}: channel is on standby')
-                        else:
+                        if not wait_for_video:
                             raise UserNotLive
+                        if not standby_reported:
+                            self.to_screen(f'{user_id}: channel is on standby')
+                            standby_reported = True
                     elif 'streamStart' in msg:
-                        return self._real_extract(url)
-        finally:
-            ws.close()
+                        # Re-extract from the top (the channel just went
+                        # live) without recursing, so repeated starts do
+                        # not grow the stack.
+                        break
+            finally:
+                ws.close()
+            if stream_data is not None:
+                break
 
-        stream_id = stream_data['uuid']
+        stream_id = traverse_obj(stream_data, ('uuid', {str}))
+        if not stream_id:
+            raise ExtractorError('Failed to find stream ID')
         m3u8_url = self._download_json(f'https://www.withny.fun/api/streams/{stream_id}/playback-url', user_id)
         m3u8_headers = {'referer': 'https://www.withny.fun/', 'origin': 'https://www.withny.fun'}
 
