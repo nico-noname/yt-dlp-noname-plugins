@@ -11,6 +11,7 @@ import time
 
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.networking import Request
+from yt_dlp.networking.exceptions import HTTPError, TransportError
 from yt_dlp.utils import (
     ExtractorError,
     UserNotLive,
@@ -208,6 +209,15 @@ class WithnyLiveIE(WithnyBaseIE):
         'only_matching': True,
     }]
 
+    def _wait_before_reconnect(self, user_id, deadline, error):
+        error = getattr(error, 'cause', None) or error
+        remaining = None if deadline is None else deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise ExtractorError(f'Connection lost while waiting for stream info: {error}', expected=True)
+        sleep = 10 if remaining is None else min(10, remaining)
+        self.to_screen(f'{user_id}: connection lost at {time.strftime("%H:%M:%S")} ({error}), reconnecting in {sleep:g}s')
+        time.sleep(sleep)
+
     def _real_extract(self, url):
         user_id = self._match_id(url)
         wait_for_video = bool(self._downloader.params.get('wait_for_video'))
@@ -217,6 +227,7 @@ class WithnyLiveIE(WithnyBaseIE):
         # wait is the point, so it stays unbounded. 120s matches the timeout
         # c-basalt's upstream enforces on this loop.
         deadline = None if wait_for_video else time.monotonic() + 120
+        previous_status = None
 
         while True:
             webpage = self._download_webpage(url, user_id)
@@ -225,19 +236,31 @@ class WithnyLiveIE(WithnyBaseIE):
             live_status = traverse_obj(channel_data, ('ivsChannel', 'state', {str}))
             if not channel_id or not live_status:
                 raise ExtractorError('Failed to find channel data')
+            if previous_status not in (None, live_status):
+                self.to_screen(f'{user_id}: channel status changed: {previous_status} -> {live_status} at {time.strftime("%H:%M:%S")}')
+            previous_status = live_status
             if live_status != 'live' and not wait_for_video:
                 raise UserNotLive(f'Channel is not live: {live_status}')
 
             if not self._get_cookies(url).get('__Secure-next-auth.session-token'):
                 self.raise_login_required()
 
-            ws = self._request_webpage(Request(
-                'wss://www.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
-                query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
-                user_id, note='Fetching stream info via WebSocket')
-            ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
+            try:
+                ws = self._request_webpage(Request(
+                    'wss://www.withny.fun/socket.io/', headers={'Origin': 'https://www.withny.fun'},
+                    query={'uuid': channel_id, 'passCode': 'undefined', 'EIO': 4, 'transport': 'websocket'}),
+                    user_id, note='Fetching stream info via WebSocket')
+                ws.send('40/channels,{"sessionID":"%s"}' % ''.join(random.choices('0123456789abcdef', k=16)))
+            except (TransportError, ExtractorError) as e:
+                # _request_webpage wraps network errors in ExtractorError(cause=...)
+                cause = e.cause if isinstance(e, ExtractorError) else e
+                if not (isinstance(cause, TransportError) or (isinstance(cause, HTTPError) and cause.status >= 500)):
+                    raise
+                self._wait_before_reconnect(user_id, deadline, e)
+                continue
             stream_data = None
             standby_reported = False
+            disconnected = None
             try:
                 while True:
                     timeout = None if deadline is None else deadline - time.monotonic()
@@ -257,6 +280,9 @@ class WithnyLiveIE(WithnyBaseIE):
                         raise ExtractorError(
                             'Timed out waiting for stream info; the channel may '
                             'require a passcode', expected=True) from None
+                    except TransportError as e:
+                        disconnected = e
+                        break
                     if not isinstance(msg, str):
                         continue
                     if 'token is invalid' in msg or 'Forbidden' in msg:
@@ -266,7 +292,11 @@ class WithnyLiveIE(WithnyBaseIE):
                         stream_data = json.loads(msg.split(',', maxsplit=1)[1])[1]
                         break
                     elif msg == '2':
-                        ws.send('3')  # heartbeat
+                        try:
+                            ws.send('3')  # heartbeat
+                        except TransportError as e:
+                            disconnected = e
+                            break
                     elif 'changeNumOfStandby' in msg:
                         if not wait_for_video:
                             raise UserNotLive
@@ -282,6 +312,8 @@ class WithnyLiveIE(WithnyBaseIE):
                 ws.close()
             if stream_data is not None:
                 break
+            if disconnected is not None:
+                self._wait_before_reconnect(user_id, deadline, disconnected)
 
         stream_id = traverse_obj(stream_data, ('uuid', {str}))
         if not stream_id:
