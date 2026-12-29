@@ -14,13 +14,3 @@ pipx で yt-dlp を入れている場合は `pipx inject yt-dlp git+https://gith
 または、このリポジトリを yt-dlp のプラグインフォルダに配置するか、`--plugin-dirs` で指定します。exe 版など pip が使えない場合はこちらです。
 - [yt-dlp's documentation](<https://github.com/yt-dlp/yt-dlp#installing-plugins>)
 
-## X Spaces の最初から録音
-
-配信中の X Spaces（音声スペースのみ）に `--live-from-start` を付けると、途中から参加しても最初から録音できます。スペースの URL でも、スペースが埋め込まれたツイートの URL でも効きます。
-
-```bash
-yt-dlp --live-from-start -N 8 <スペースまたはツイートのURL>
-```
-
-- `-N 8`（並列ダウンロード）がおすすめです。単一接続だとほぼ実時間ペースでしか追いつけません。
-- ホストがミュートしていた区間は音声データ自体が無いため、その分詰まって録音が短くなります。
