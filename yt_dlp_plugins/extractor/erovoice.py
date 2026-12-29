@@ -2,7 +2,7 @@ import re
 from urllib.parse import unquote, urlencode
 
 from yt_dlp.extractor.common import InfoExtractor
-from yt_dlp.utils import ExtractorError, OnDemandPagedList, parse_count, unified_timestamp
+from yt_dlp.utils import ExtractorError, parse_count, unified_timestamp
 
 
 class EroVoiceBaseIE(InfoExtractor):
@@ -191,7 +191,10 @@ class EroVoiceUserIE(EroVoiceBaseIE):
         # loaded by infinite scroll through admin-ajax.
         seen = set(first_urls)
         yield from (self.url_result(u) for u in first_urls)
-        start = 50
+        # Advance by the number of posts actually received, not a
+        # fixed 50: the first page may hold more, and the ajax
+        # response may hold fewer.
+        start = len(first_urls)
         while len(first_urls) >= 50:
             response = self._download_json(
                 'https://erovoice-ch.com/wp-admin/admin-ajax.php', user_id,
@@ -200,15 +203,19 @@ class EroVoiceUserIE(EroVoiceBaseIE):
                     'userName': user_id, 'items': 50, 'start': start,
                     'ajax': 'true'}).encode(),
                 headers={'Referer': 'https://erovoice-ch.com/%s' % user_id})
-            urls = [u for u in self._post_urls(response.get('getDatas') or '')
-                    if u not in seen]
-            if not urls:
+            if not isinstance(response, dict) or not isinstance(
+                    response.get('getDatas') or '', str):
+                raise ExtractorError(
+                    'Unexpected author posts response', video_id=user_id)
+            received = self._post_urls(response.get('getDatas') or '')
+            if not received:
                 break
+            urls = [u for u in received if u not in seen]
             seen.update(urls)
             yield from (self.url_result(u) for u in urls)
             if response.get('end'):
                 break
-            start += 50
+            start += len(received)
 
 
 class EroVoiceLiveListIE(EroVoiceBaseIE):
@@ -220,25 +227,34 @@ class EroVoiceLiveListIE(EroVoiceBaseIE):
     _VALID_URL = r'https?://(?:www\.)?erovoice-ch\.com/live(?:/page/\d+)?/?$'
 
     def _fetch_page(self, page):
-        # OnDemandPagedList calls with 0-based page numbers.
-        if self._end_page is not None and page > self._end_page:
-            return []
+        # page is 0-based; the site's /live/page/ is 1-based.
         webpage = self._download_webpage(
             'https://erovoice-ch.com/live/page/%d' % (page + 1), 'live',
             note='Downloading page %d' % (page + 1))
         slugs = [slug for slug in dict.fromkeys(re.findall(
             r'https://erovoice-ch\.com/live/([a-zA-Z0-9_-]+)', webpage))
-            if slug != 'page' and slug not in self._seen]
-        if '/live/page/%d' % (page + 2) not in webpage:
+            if slug != 'page']
+        if '/live/page/%d' % (page + 2) not in webpage or not slugs:
             self._end_page = page
+        slugs = [slug for slug in slugs if slug not in self._seen]
         self._seen.update(slugs)
-        if not slugs:
-            self._end_page = page
         return [self.url_result('https://erovoice-ch.com/live/%s' % slug)
                 for slug in slugs]
 
     def _real_extract(self, url):
         self._seen = set()
         self._end_page = None
-        entries = OnDemandPagedList(self._fetch_page, 20)
-        return self.playlist_result(entries, 'live', 'ライブ配信アーカイブ')
+
+        # A plain generator, not OnDemandPagedList: deduping a
+        # cross-page duplicate makes a page yield fewer than the
+        # fixed page size, which OnDemandPagedList would mistake
+        # for the final page and drop the rest.
+        def entries():
+            page = 0
+            while True:
+                yield from self._fetch_page(page)
+                if self._end_page is not None and page >= self._end_page:
+                    break
+                page += 1
+
+        return self.playlist_result(entries(), 'live', 'ライブ配信アーカイブ')
