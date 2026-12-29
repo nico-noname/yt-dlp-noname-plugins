@@ -13,4 +13,3 @@ pipx で yt-dlp を入れている場合は `pipx inject yt-dlp git+https://gith
 
 または、このリポジトリを yt-dlp のプラグインフォルダに配置するか、`--plugin-dirs` で指定します。exe 版など pip が使えない場合はこちらです。
 - [yt-dlp's documentation](<https://github.com/yt-dlp/yt-dlp#installing-plugins>)
-
