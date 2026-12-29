@@ -79,15 +79,33 @@ class KoemimiUserIE(InfoExtractor):
             query += '&sort=%s' % self._sort
         webpage = self._download_webpage(
             'https://koemimi.com/u/%s%s' % (self._user_id, query),
-            self._user_id, note='Downloading page %d' % (page + 1))
+            self._user_id, note='Downloading page %d' % (page + 1),
+            # An out-of-range page may 404; that is the end of the
+            # list, not an error after yielding everything so far.
+            expected_status=404 if page else None)
         if page == 0:
             self._title = re.sub(
                 r'\s*の音声(?:\s*\|\s*koemimi)?\s*$', '',
                 self._og_search_title(webpage) or self._user_id)
-        # A pinned clip is shown above the list and excluded from it,
-        # so collect clip links from the whole page and dedupe.
+        # A pinned clip is shown above the list and excluded from
+        # it, so collect the pinned area plus the clip list itself.
+        # Links below the list (related clips etc.) must not count:
+        # they can change per page and would keep paging forever.
+        list_start = webpage.find('data-testid="clip-list"')
+        if list_start < 0:
+            # No list (empty/out-of-range page, or markup changed):
+            # on the first page fall back to page-wide links, but
+            # never page further on that basis.
+            self._list_count = 0
+            areas = webpage if page == 0 else ''
+        else:
+            list_end = webpage.find('</ol>', list_start)
+            clip_list = webpage[list_start:list_end if list_end >= 0 else None]
+            self._list_count = len(dict.fromkeys(
+                re.findall(r'href="/c/([a-z0-9]+)"', clip_list)))
+            areas = webpage[:list_start] + clip_list
         clip_ids = [clip_id for clip_id in dict.fromkeys(
-            re.findall(r'href="/c/([a-z0-9]+)"', webpage))
+            re.findall(r'href="/c/([a-z0-9]+)"', areas))
             if clip_id not in self._seen]
         self._seen.update(clip_ids)
         return [self.url_result('https://koemimi.com/c/%s' % clip_id)
@@ -107,13 +125,11 @@ class KoemimiUserIE(InfoExtractor):
 
         def entries():
             yield from first_page
-            if len(first_page) >= 20:
-                page = 1
-                while True:
-                    results = self._fetch_page(page)
-                    if not results:
-                        break
-                    yield from results
-                    page += 1
+            # Page on while the clip list itself is full (20); the
+            # pinned clip does not count towards it.
+            page = 1
+            while self._list_count >= 20:
+                yield from self._fetch_page(page)
+                page += 1
 
         return self.playlist_result(entries(), self._user_id, self._title)
